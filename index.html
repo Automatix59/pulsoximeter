@@ -1,0 +1,560 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#111111" />
+  <title>Pulsoximeter BLE</title>
+
+  <style>
+    :root {
+      color-scheme: dark;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: #111;
+      color: #fff;
+      min-height: 100vh;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      padding: 20px;
+    }
+
+    .app {
+      width: 100%;
+      max-width: 520px;
+    }
+
+    h1 {
+      font-size: 30px;
+      margin: 0 0 8px;
+      text-align: center;
+    }
+
+    .subtitle {
+      text-align: center;
+      color: #aaa;
+      margin-bottom: 24px;
+    }
+
+    .status {
+      padding: 12px 16px;
+      border-radius: 12px;
+      background: #1f1f1f;
+      margin-bottom: 18px;
+      text-align: center;
+      font-size: 15px;
+    }
+
+    .grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 14px;
+      margin-bottom: 20px;
+    }
+
+    .card {
+      background: #1c1c1e;
+      border-radius: 18px;
+      padding: 24px 16px;
+      text-align: center;
+      box-shadow: 0 6px 20px rgba(0,0,0,.25);
+    }
+
+    .label {
+      font-size: 16px;
+      color: #aaa;
+      margin-bottom: 8px;
+    }
+
+    .value {
+      font-size: 54px;
+      font-weight: 700;
+      line-height: 1;
+    }
+
+    .unit {
+      margin-top: 8px;
+      font-size: 15px;
+      color: #aaa;
+    }
+
+    button {
+      width: 100%;
+      padding: 16px;
+      border: 0;
+      border-radius: 14px;
+      font-size: 18px;
+      font-weight: 600;
+      background: #0a84ff;
+      color: #fff;
+      margin-bottom: 12px;
+    }
+
+    button:disabled {
+      opacity: .45;
+    }
+
+    .secondary {
+      background: #2c2c2e;
+    }
+
+    .time {
+      text-align: center;
+      margin-top: 12px;
+      color: #bbb;
+      font-size: 14px;
+      min-height: 20px;
+    }
+
+    .hint {
+      margin-top: 22px;
+      padding: 14px;
+      border-radius: 12px;
+      background: #1c1c1e;
+      color: #aaa;
+      font-size: 13px;
+      line-height: 1.5;
+    }
+
+    @media (max-width: 420px) {
+      .value {
+        font-size: 46px;
+      }
+    }
+  </style>
+</head>
+
+<body>
+  <main class="app">
+    <h1>Pulsoximeter</h1>
+    <div class="subtitle">ESP32-S3 BLE</div>
+
+    <div id="status" class="status">
+      Nicht verbunden
+    </div>
+
+    <section class="grid">
+      <div class="card">
+        <div class="label">Puls</div>
+        <div id="bpm" class="value">--</div>
+        <div class="unit">BPM</div>
+      </div>
+
+      <div class="card">
+        <div class="label">Sauerstoff</div>
+        <div id="spo2" class="value">--</div>
+        <div class="unit">SpO₂ %</div>
+      </div>
+    </section>
+
+    <button id="connectButton">
+      Pulsoximeter verbinden
+    </button>
+
+    <button id="setTimeButton" class="secondary" disabled>
+      Uhrzeit erneut setzen
+    </button>
+
+    <div id="timeInfo" class="time"></div>
+
+    <div class="hint">
+      Die App verwendet den BLE-Service des Pulsoximeters.
+      Nach dem Verbinden wird die aktuelle iPhone-Zeit automatisch
+      als Unix-Zeit an den ESP32 übertragen.
+    </div>
+  </main>
+
+  <script>
+    // =========================================================
+    // BLE UUIDs passend zu ESP32 Version 0.0.7
+    // =========================================================
+
+    const SERVICE_UUID  = "10000000-0000-0000-0000-000000000001";
+    const BPM_UUID      = "10000000-0000-0000-0000-000000000002";
+    const SPO2_UUID     = "10000000-0000-0000-0000-000000000003";
+    const SET_TIME_UUID = "10000000-0000-0000-0000-000000000004";
+
+
+    // =========================================================
+    // DOM
+    // =========================================================
+
+    const statusEl = document.getElementById("status");
+    const bpmEl = document.getElementById("bpm");
+    const spo2El = document.getElementById("spo2");
+    const connectButton = document.getElementById("connectButton");
+    const setTimeButton = document.getElementById("setTimeButton");
+    const timeInfo = document.getElementById("timeInfo");
+
+
+    // =========================================================
+    // BLE Variablen
+    // =========================================================
+
+    let bluetoothDevice = null;
+    let gattServer = null;
+
+    let bpmCharacteristic = null;
+    let spo2Characteristic = null;
+    let setTimeCharacteristic = null;
+
+
+    // =========================================================
+    // Hilfsfunktionen
+    // =========================================================
+
+    function setStatus(text) {
+      statusEl.textContent = text;
+    }
+
+
+    function decodeText(dataView) {
+      return new TextDecoder("utf-8").decode(dataView.buffer);
+    }
+
+
+    function extractNumericValue(text, type) {
+      // Unterstützt:
+      // "72"
+      // "28.08.2026 18:30:12 | BPM: 72"
+      // "28.08.2026 18:30:12 | SpO2: 98"
+
+      if (type === "BPM") {
+        const match = text.match(/BPM:\s*([0-9]+(?:[.,][0-9]+)?)/i);
+        if (match) return match[1].replace(",", ".");
+      }
+
+      if (type === "SpO2") {
+        const match = text.match(/SpO2:\s*([0-9]+(?:[.,][0-9]+)?)/i);
+        if (match) return match[1].replace(",", ".");
+      }
+
+      const simple = text.match(/([0-9]+(?:[.,][0-9]+)?)/);
+      return simple ? simple[1].replace(",", ".") : "--";
+    }
+
+
+    function extractTimestamp(text) {
+      const match = text.match(
+        /(\d{2}\.\d{2}\.\d{4}\s+\d{2}:\d{2}:\d{2})/
+      );
+
+      return match ? match[1] : "";
+    }
+
+
+    // =========================================================
+    // BLE Events
+    // =========================================================
+
+    function onBpmChanged(event) {
+      const text = decodeText(event.target.value);
+
+      bpmEl.textContent =
+        extractNumericValue(text, "BPM");
+
+      const timestamp = extractTimestamp(text);
+
+      if (timestamp) {
+        timeInfo.textContent =
+          "Letzte Messung: " + timestamp;
+      }
+
+      console.log("BPM:", text);
+    }
+
+
+    function onSpo2Changed(event) {
+      const text = decodeText(event.target.value);
+
+      spo2El.textContent =
+        extractNumericValue(text, "SpO2");
+
+      const timestamp = extractTimestamp(text);
+
+      if (timestamp) {
+        timeInfo.textContent =
+          "Letzte Messung: " + timestamp;
+      }
+
+      console.log("SpO2:", text);
+    }
+
+
+    function onDisconnected() {
+      setStatus("Verbindung getrennt");
+
+      connectButton.disabled = false;
+      connectButton.textContent =
+        "Pulsoximeter verbinden";
+
+      setTimeButton.disabled = true;
+
+      bpmEl.textContent = "--";
+      spo2El.textContent = "--";
+
+      gattServer = null;
+
+      bpmCharacteristic = null;
+      spo2Characteristic = null;
+      setTimeCharacteristic = null;
+    }
+
+
+    // =========================================================
+    // Zeit setzen
+    // =========================================================
+
+    async function setDeviceTime() {
+      if (!setTimeCharacteristic) {
+        return;
+      }
+
+      // Aktuelle Unix-Zeit in Sekunden
+      const unixSeconds =
+        Math.floor(Date.now() / 1000);
+
+      const text =
+        unixSeconds.toString();
+
+      const data =
+        new TextEncoder().encode(text);
+
+      await setTimeCharacteristic.writeValue(data);
+
+      const localTime =
+        new Date().toLocaleString("de-DE");
+
+      timeInfo.textContent =
+        "ESP32-Zeit gesetzt: " + localTime;
+
+      console.log(
+        "Unix-Zeit gesendet:",
+        unixSeconds
+      );
+    }
+
+
+    // =========================================================
+    // Verbinden
+    // =========================================================
+
+    async function connectPulsoximeter() {
+
+      if (!navigator.bluetooth) {
+        setStatus(
+          "Web Bluetooth wird von diesem Browser nicht unterstützt."
+        );
+
+        return;
+      }
+
+      try {
+
+        connectButton.disabled = true;
+
+        setStatus(
+          "Suche Pulsoximeter..."
+        );
+
+
+        // -----------------------------------------------------
+        // Gerät auswählen
+        // -----------------------------------------------------
+
+        bluetoothDevice =
+          await navigator.bluetooth.requestDevice({
+            filters: [
+              {
+                services: [SERVICE_UUID]
+              }
+            ],
+            optionalServices: [
+              SERVICE_UUID
+            ]
+          });
+
+
+        bluetoothDevice.addEventListener(
+          "gattserverdisconnected",
+          onDisconnected
+        );
+
+
+        setStatus(
+          "Verbinde mit " +
+          bluetoothDevice.name +
+          "..."
+        );
+
+
+        // -----------------------------------------------------
+        // GATT verbinden
+        // -----------------------------------------------------
+
+        gattServer =
+          await bluetoothDevice.gatt.connect();
+
+
+        const service =
+          await gattServer.getPrimaryService(
+            SERVICE_UUID
+          );
+
+
+        // -----------------------------------------------------
+        // Characteristics holen
+        // -----------------------------------------------------
+
+        bpmCharacteristic =
+          await service.getCharacteristic(
+            BPM_UUID
+          );
+
+
+        spo2Characteristic =
+          await service.getCharacteristic(
+            SPO2_UUID
+          );
+
+
+        setTimeCharacteristic =
+          await service.getCharacteristic(
+            SET_TIME_UUID
+          );
+
+
+        // -----------------------------------------------------
+        // Notifications einschalten
+        // -----------------------------------------------------
+
+        await bpmCharacteristic.startNotifications();
+
+        bpmCharacteristic.addEventListener(
+          "characteristicvaluechanged",
+          onBpmChanged
+        );
+
+
+        await spo2Characteristic.startNotifications();
+
+        spo2Characteristic.addEventListener(
+          "characteristicvaluechanged",
+          onSpo2Changed
+        );
+
+
+        // -----------------------------------------------------
+        // Aktuelle Werte einmal lesen
+        // -----------------------------------------------------
+
+        try {
+          const bpmValue =
+            await bpmCharacteristic.readValue();
+
+          onBpmChanged({
+            target: {
+              value: bpmValue
+            }
+          });
+        } catch (error) {
+          console.log(
+            "BPM Startwert konnte nicht gelesen werden:",
+            error
+          );
+        }
+
+
+        try {
+          const spo2Value =
+            await spo2Characteristic.readValue();
+
+          onSpo2Changed({
+            target: {
+              value: spo2Value
+            }
+          });
+        } catch (error) {
+          console.log(
+            "SpO2 Startwert konnte nicht gelesen werden:",
+            error
+          );
+        }
+
+
+        // -----------------------------------------------------
+        // Uhrzeit automatisch setzen
+        // -----------------------------------------------------
+
+        await setDeviceTime();
+
+
+        setStatus(
+          "Verbunden mit " +
+          bluetoothDevice.name
+        );
+
+
+        connectButton.textContent =
+          "Verbunden";
+
+        setTimeButton.disabled =
+          false;
+
+      } catch (error) {
+
+        console.error(error);
+
+        setStatus(
+          "Fehler: " +
+          error.message
+        );
+
+        connectButton.disabled =
+          false;
+
+        connectButton.textContent =
+          "Pulsoximeter verbinden";
+      }
+    }
+
+
+    // =========================================================
+    // Buttons
+    // =========================================================
+
+    connectButton.addEventListener(
+      "click",
+      connectPulsoximeter
+    );
+
+
+    setTimeButton.addEventListener(
+      "click",
+      async () => {
+
+        try {
+
+          await setDeviceTime();
+
+        } catch (error) {
+
+          console.error(error);
+
+          setStatus(
+            "Uhrzeit konnte nicht gesetzt werden."
+          );
+        }
+      }
+    );
+  </script>
+</body>
+</html>
